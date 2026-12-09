@@ -87,15 +87,15 @@ case "${ARCH}" in
     *) fail "unsupported ARCH '${ARCH}' (amd64 or arm64)" ;;
 esac
 
-KAIROS_VERSION="${KAIROS_VERSION:-4.1.2}"
+KAIROS_VERSION="${KAIROS_VERSION:-4.8.0}"
 K8S_DISTRO="k3s"
-K8S_VERSION="${K8S_VERSION:-v1.35.5-k3s1}"
-HADRON_VERSION="${HADRON_VERSION:-v0.4.0}"
+K8S_VERSION="${K8S_VERSION:-v1.36.6-k3s1}"
+HADRON_VERSION="${HADRON_VERSION:-v0.6.3}"
 
 # Kairos v4 publishes prebuilt images as the "hadron" flavor; the ubuntu
 # flavor repositories are no longer updated by the release pipeline.
 KAIROS_IMAGE="${KAIROS_IMAGE:-quay.io/kairos/hadron:${HADRON_VERSION}-standard-${ARCH}-generic-v${KAIROS_VERSION}-${K8S_DISTRO}-${K8S_VERSION}}"
-AURORABOOT_IMAGE="${AURORABOOT_IMAGE:-quay.io/kairos/auroraboot:v0.25.2}"
+AURORABOOT_IMAGE="${AURORABOOT_IMAGE:-quay.io/kairos/auroraboot:v4.8.0}"
 AGE_KEY_FILE="${AGE_KEY_FILE:-${repo_root}/.keys/${cluster}.agekey}"
 SOPS_VERSION="${SOPS_VERSION:-latest}"
 YQ_VERSION="${YQ_VERSION:-latest}"
