@@ -140,7 +140,7 @@ mkdir -p "${overlay_dir}"
 
 # --- Cilium bootstrap manifest (ADR 0019) -------------------------------------
 
-for tool in git kustomize helm; do
+for tool in git kustomize helm yq; do
     command -v "${tool}" > /dev/null 2>&1 || fail "${tool} not found (needed to render the Cilium manifest)"
 done
 
@@ -156,14 +156,19 @@ git clone --quiet --depth 1 --branch "${GITOPS_REF}" "${gitops_repo}" "${gitops_
 [[ -x "${gitops_dir}/scripts/render-cilium.sh" ]] \
     || fail "scripts/render-cilium.sh missing in ${gitops_repo}@${GITOPS_REF}"
 
-"${gitops_dir}/scripts/render-cilium.sh" "${cluster}" > "${overlay_dir}/cilium.yaml" \
-    || fail "Cilium render failed"
-[[ -s "${overlay_dir}/cilium.yaml" ]] || fail "Cilium render is empty"
-chmod 0644 "${overlay_dir}/cilium.yaml"
-
 gitops_sha="$(git -C "${gitops_dir}" rev-parse HEAD)"
-echo "${gitops_sha}" > "${overlay_dir}/cilium.sha"
-echo "build-iso: Cilium manifest rendered from ${gitops_repo}@${gitops_sha}"
+if [[ -d "${gitops_dir}/clusters/${cluster}/apps/cilium" ]]; then
+    "${gitops_dir}/scripts/render-cilium.sh" "${cluster}" > "${overlay_dir}/cilium.yaml" \
+        || fail "Cilium render failed"
+    [[ -s "${overlay_dir}/cilium.yaml" ]] || fail "Cilium render is empty"
+    chmod 0644 "${overlay_dir}/cilium.yaml"
+    echo "${gitops_sha}" > "${overlay_dir}/cilium.sha"
+    echo "build-iso: Cilium manifest rendered from ${gitops_repo}@${gitops_sha}"
+else
+    # No Cilium app for this cluster: the ISO can join nodes, but the
+    # dispatcher refuses a genesis install.
+    echo "build-iso: WARNING: no Cilium app for ${cluster} in ${gitops_repo}@${gitops_sha}; genesis installs will fail"
+fi
 
 # --- Static sops binary (cached in build/, checksum-verified) -----------------
 

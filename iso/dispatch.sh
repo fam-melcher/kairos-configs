@@ -290,6 +290,7 @@ if [ -z "${role_fragment}" ]; then
     {
         printf '%s\n' \
             '#cloud-config' \
+            "# Cilium from kairos-gitops@$(cat "${script_dir}/cilium.sha" 2> /dev/null || echo unknown)" \
             'stages:' \
             '  initramfs:' \
             '    - name: "Stage Cilium bootstrap manifest"' \
@@ -301,7 +302,7 @@ if [ -z "${role_fragment}" ]; then
             '          content: |'
         sed 's/^/            /' "${script_dir}/cilium.yaml"
     } > "${oem_dir}/15-cilium-bootstrap.yaml"
-    echo "dispatch: staged Cilium bootstrap manifest ($(wc -c < "${script_dir}/cilium.yaml") bytes)"
+    echo "dispatch: staged Cilium bootstrap manifest ($(wc -c < "${script_dir}/cilium.yaml") bytes, kairos-gitops@$(cat "${script_dir}/cilium.sha" 2> /dev/null || echo unknown))"
 fi
 
 echo "dispatch: fetching ${role_fragment}"

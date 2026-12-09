@@ -39,8 +39,9 @@ In the genesis branch, `iso/dispatch.sh` wraps the manifest into
 `/oem/15-cilium-bootstrap.yaml`, an `initramfs` stage that writes
 `/etc/kairos-cluster/cilium.yaml`. The `boot` stage of `16-argocd.yaml` applies
 it once with `kubectl apply --server-side --force-conflicts
---field-manager=argocd-controller`, waits for the agent and operator, and only
-then installs Argo CD. The existing sentinel keeps it one-shot.
+--field-manager=argocd-controller`, waits for the agent and for the operator to
+be Available (one replica suffices; the second stays Pending while genesis is
+the only node), and only then installs Argo CD. The existing sentinel keeps it one-shot.
 
 Argo CD's Cilium app uses `ServerSideApply=true` and the same field manager,
 so it adopts the objects without conflicts and later moves them to whatever
@@ -48,7 +49,10 @@ git says.
 
 ## Consequences
 
-- The ISO build needs `kustomize`, `helm` and `yq`, and network access to
+- A cluster without a Cilium app in kairos-gitops (today `k8s-dev`) still
+  gets an ISO for joining nodes; the build warns, and the dispatcher refuses a
+  genesis install.
+- The ISO build needs `git`, `kustomize`, `helm` and `yq`, and network access to
   GitHub and the chart repository.
 - The bootstrap version is the repository state at ISO build time. Rebuild
   the ISO when Cilium moves by more than one minor version (Cilium supports

@@ -9,7 +9,7 @@ the key backup. Covers a fresh workstation and a fresh cluster.
 - `age`, `sops` (e.g. `brew install age sops`)
 - a container engine with a running daemon — docker, podman, or nerdctl
   (`scripts/build-iso.sh` auto-detects)
-- `kustomize`, `helm` and `yq` (mikefarah) to render the Cilium bootstrap
+- `git`, `kustomize`, `helm` and `yq` (mikefarah) to render the Cilium bootstrap
   manifest during the ISO build (`brew install kustomize helm yq`)
 - `dig` and `ssh` for headless provisioning
 
