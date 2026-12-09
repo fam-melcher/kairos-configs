@@ -1,5 +1,6 @@
 #cloud-config
-# ArgoCD bootstrap (ADR 0015; installation mechanism corrected — ADR 0017).
+# Cilium + ArgoCD bootstrap (ADR 0015, 0017, 0019). Cilium goes first: the
+# node has no CNI (flannel off), and ArgoCD's pods cannot start without one.
 # BOOTSTRAP-ROLE: installer-selected — never reference from fragments.list.
 #
 # Fetched by iso/dispatch.sh only in the genesis branch (mirrors
@@ -77,6 +78,17 @@ stages:
               _attempt=$((_attempt + 1))
               sleep 2
           done
+
+          # Cilium first (ADR 0019): staged by 15-cilium-bootstrap.yaml.
+          # Same field manager as the Argo CD app, so Argo CD adopts it.
+          [ -s /etc/kairos-cluster/cilium.yaml ] \
+              || { echo "argocd bootstrap: /etc/kairos-cluster/cilium.yaml missing" >&2; exit 1; }
+          kubectl apply --server-side --force-conflicts --field-manager=argocd-controller \
+              -f /etc/kairos-cluster/cilium.yaml
+          kubectl -n kube-system rollout status daemonset/cilium --timeout=600s \
+              || { echo "argocd bootstrap: cilium agent never became ready" >&2; exit 1; }
+          kubectl -n kube-system rollout status deployment/cilium-operator --timeout=600s \
+              || { echo "argocd bootstrap: cilium operator never became ready" >&2; exit 1; }
 
           kubectl create namespace argocd --dry-run=client -o yaml \
               | kubectl apply --server-side --force-conflicts -f -

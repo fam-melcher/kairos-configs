@@ -63,10 +63,8 @@ it.
 ## Consequences
 
 - A freshly installed server can join the running cluster.
-- Building a new cluster (the first server, `10-server-init.yaml`) is not
-  supported yet: k3s starts without Flannel and kube-proxy, and Cilium only
-  arrives through Argo CD, whose pods need a CNI. A one-shot Cilium apply before
-  Argo CD follows separately.
+- Building a new cluster (the first server) needs a CNI before Argo CD; see
+  [ADR 0019](0019-cilium-bootstrap-at-genesis.md).
 - A fresh node still gets one NodeOp reboot (OIDC, pod security, hardening,
   the secrets-encryption `/oem` marker write). Accepted, same as before.
 - Bumping the image in `scripts/build-iso.sh` is part of every upgrade round.

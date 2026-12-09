@@ -283,6 +283,25 @@ if [ -z "${role_fragment}" ]; then
     argocd_fragment="configs/roles/16-argocd.yaml"
     fetch "${CONFIG_BASE_URL}/${argocd_fragment}" "${oem_dir}/$(basename "${argocd_fragment}")" \
         || fail "failed to fetch ${argocd_fragment}"
+
+    # Cilium bootstrap (ADR 0019): the manifest is rendered at ISO build and
+    # is not visible on the installed system, so it travels inside a fragment.
+    [ -s "${script_dir}/cilium.yaml" ] || fail "cilium.yaml missing or empty in overlay"
+    {
+        printf '%s\n' \
+            '#cloud-config' \
+            'stages:' \
+            '  initramfs:' \
+            '    - name: "Stage Cilium bootstrap manifest"' \
+            '      files:' \
+            '        - path: /etc/kairos-cluster/cilium.yaml' \
+            '          permissions: 0600' \
+            '          owner: 0' \
+            '          group: 0' \
+            '          content: |'
+        sed 's/^/            /' "${script_dir}/cilium.yaml"
+    } > "${oem_dir}/15-cilium-bootstrap.yaml"
+    echo "dispatch: staged Cilium bootstrap manifest ($(wc -c < "${script_dir}/cilium.yaml") bytes)"
 fi
 
 echo "dispatch: fetching ${role_fragment}"

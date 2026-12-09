@@ -41,6 +41,10 @@
 #                     build time so fixes arrive automatically; pin for
 #                     reproducible builds)
 #   YQ_VERSION        yq release to bundle (default: latest, same tradeoff)
+#   GITOPS_REF        branch or tag of the cluster's gitops repo to render the
+#                     Cilium bootstrap manifest from (default: main)
+#
+# Build machine needs kustomize, helm and yq for the Cilium render (ADR 0019).
 
 set -euo pipefail
 
@@ -133,6 +137,33 @@ overlay_dir="${build_dir}/overlay/dispatch"
 # The overlay is fully generated — rebuild it from scratch on every run.
 rm -rf "${build_dir}/overlay"
 mkdir -p "${overlay_dir}"
+
+# --- Cilium bootstrap manifest (ADR 0019) -------------------------------------
+
+for tool in git kustomize helm; do
+    command -v "${tool}" > /dev/null 2>&1 || fail "${tool} not found (needed to render the Cilium manifest)"
+done
+
+GITOPS_REF="${GITOPS_REF:-main}"
+gitops_repo="$(yq eval '.values.gitops-repo' "${repo_root}/clusters/${cluster}/config/11-cluster.yaml")"
+[[ -n "${gitops_repo}" && "${gitops_repo}" != "null" ]] \
+    || fail "gitops-repo missing in clusters/${cluster}/config/11-cluster.yaml"
+
+gitops_dir="${build_dir}/gitops-src"
+rm -rf "${gitops_dir}"
+git clone --quiet --depth 1 --branch "${GITOPS_REF}" "${gitops_repo}" "${gitops_dir}" \
+    || fail "cannot clone ${gitops_repo} at ${GITOPS_REF}"
+[[ -x "${gitops_dir}/scripts/render-cilium.sh" ]] \
+    || fail "scripts/render-cilium.sh missing in ${gitops_repo}@${GITOPS_REF}"
+
+"${gitops_dir}/scripts/render-cilium.sh" "${cluster}" > "${overlay_dir}/cilium.yaml" \
+    || fail "Cilium render failed"
+[[ -s "${overlay_dir}/cilium.yaml" ]] || fail "Cilium render is empty"
+chmod 0644 "${overlay_dir}/cilium.yaml"
+
+gitops_sha="$(git -C "${gitops_dir}" rev-parse HEAD)"
+echo "${gitops_sha}" > "${overlay_dir}/cilium.sha"
+echo "build-iso: Cilium manifest rendered from ${gitops_repo}@${gitops_sha}"
 
 # --- Static sops binary (cached in build/, checksum-verified) -----------------
 
