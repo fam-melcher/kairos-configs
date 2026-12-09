@@ -49,8 +49,9 @@ In the install config (this repo):
   `/etc/rancher/k3s/config.yaml.d/`. The content is byte-identical to what the
   NodeOps `k3s-secrets-encryption` and `k3s-cilium` write.
 - `configs/base/00-base.yaml`: `install.ephemeral_mounts: ["/usr/libexec"]`.
-  kairos-agent then writes the same `/oem/10_user_custom_mounts.yaml` as the
-  NodeOp.
+  kairos-agent then writes an equivalent `/oem/10_user_custom_mounts.yaml`,
+  with the value unquoted; the NodeOp's preflight accepts both forms
+  (`kairos-gitops` ADR 0019).
 
 In NodeOps only (`kairos-gitops`): OIDC, pod security, hardening, the
 secrets-encryption `/oem` marker write, and the persistent upgrade rounds.
@@ -62,6 +63,10 @@ it.
 ## Consequences
 
 - A freshly installed server can join the running cluster.
+- Building a new cluster (the first server, `10-server-init.yaml`) is not
+  supported yet: k3s starts without Flannel and kube-proxy, and Cilium only
+  arrives through Argo CD, whose pods need a CNI. A one-shot Cilium apply before
+  Argo CD follows separately.
 - A fresh node still gets one NodeOp reboot (OIDC, pod security, hardening,
   the secrets-encryption `/oem` marker write). Accepted, same as before.
 - Bumping the image in `scripts/build-iso.sh` is part of every upgrade round.
