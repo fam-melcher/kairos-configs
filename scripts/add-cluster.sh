@@ -15,6 +15,8 @@
 #   .keys/<name>.agekey                      new cluster age key (never committed)
 #   .sops.yaml                               appended creation rule for the cluster
 #   clusters/<name>/secrets/k3s-token.sops.yaml  fresh token, sops-encrypted
+#   clusters/<name>/secrets/join-check-token.sops.yaml  read-only skew-gate
+#                     token (scripts/add-join-check-token.sh, ADR 0020)
 #
 # Refuses to touch anything that already exists. The plaintext token is
 # piped straight into sops and never written to disk.
@@ -105,10 +107,13 @@ openssl rand -hex 32 \
 
 echo "add-cluster: wrote clusters/${cluster}/secrets/k3s-token.sops.yaml"
 
+"${repo_root}/scripts/add-join-check-token.sh" "${cluster}"
+
 # --- Next steps ---------------------------------------------------------------
 
 echo
 echo "add-cluster: cluster '${cluster}' scaffolded. Next steps:"
 echo "  scripts/add-node.sh ${cluster} <uuid-or-node-id> [install-device]"
 echo "  scripts/build-iso.sh <branch> ${cluster}"
+echo "after genesis: scripts/record-ca-hash.sh ${cluster}, then commit clusters/${cluster}/config/ca-hash"
 echo "add-cluster: NOTE: .keys/${cluster}.agekey is local-only secret material — back it up."

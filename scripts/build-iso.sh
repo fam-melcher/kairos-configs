@@ -15,6 +15,12 @@
 #   - an ISO overlay with dispatch.sh, dispatch.env, a static sops binary
 #     and the cluster's age key
 #
+# Versions come from kairos-gitops (ADR 0020): its main branch is resolved to
+# one commit; the image (and from it Kairos, Hadron and k3s) is the target of
+# the cluster's single upgrade round at that commit, Cilium is rendered from
+# the cluster's app, and the Argo CD pin is read from its version patch. A
+# missing piece fails the build.
+#
 # Only tools missing from the hadron image are bundled: curl ships with
 # hadron, sops and yq do not. yq (mikefarah/yq) does the dispatcher's YAML
 # reading — 11-cluster.yaml is data, not something to parse with sed.
@@ -30,21 +36,16 @@
 #            defaults to k8s-dev for dev
 #
 # Environment overrides:
-#   ARCH              target architecture: amd64 or arm64 (default: amd64)
-#   KAIROS_VERSION    Kairos release (default below), used for image + ISO name
-#   K8S_VERSION       bundled k3s version tag
-#   HADRON_VERSION    hadron flavor release
-#   KAIROS_IMAGE      full image override (skips construction from the above)
-#   AURORABOOT_IMAGE  AuroraBoot builder image
+#   ARCH              target architecture: amd64 or arm64 (default: the
+#                     upgrade round's architecture)
+#   AURORABOOT_IMAGE  AuroraBoot builder image (default: pinned in this script)
 #   AGE_KEY_FILE      cluster age key (default: .keys/<cluster>.agekey)
 #   SOPS_VERSION      sops release to bundle (default: latest — resolved at
 #                     build time so fixes arrive automatically; pin for
 #                     reproducible builds)
 #   YQ_VERSION        yq release to bundle (default: latest, same tradeoff)
-#   GITOPS_REF        branch or tag of the cluster's gitops repo to render the
-#                     Cilium bootstrap manifest from (default: main)
 #
-# Build machine needs kustomize, helm and yq for the Cilium render (ADR 0019).
+# Build machine needs git, kustomize, helm, yq and curl.
 
 set -euo pipefail
 
@@ -83,29 +84,76 @@ available_clusters() {
 [[ -d "${repo_root}/clusters/${cluster}" ]] \
     || fail "unknown cluster '${cluster}' — available: $(available_clusters)"
 
-# --- Versions (single source for image tag and ISO name) ----------------------
+# --- Preconditions (tools) ----------------------------------------------------
 
-ARCH="${ARCH:-amd64}"
+for tool in git kustomize helm yq curl; do
+    command -v "${tool}" > /dev/null 2>&1 || fail "${tool} not found"
+done
+
+# --- kairos-gitops at one commit (ADR 0020) -----------------------------------
+
+gitops_repo="$(yq eval '.values.gitops-repo' "${repo_root}/clusters/${cluster}/config/11-cluster.yaml")"
+[[ -n "${gitops_repo}" && "${gitops_repo}" != "null" ]] \
+    || fail "gitops-repo missing in clusters/${cluster}/config/11-cluster.yaml"
+gitops_slug="${gitops_repo#https://github.com/}"
+gitops_slug="${gitops_slug%.git}"
+[[ "${gitops_slug}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
+    || fail "gitops-repo '${gitops_repo}' is not a github.com repository URL"
+
+gitops_sha="$(git ls-remote "${gitops_repo}" refs/heads/main | cut -f1)"
+[[ "${gitops_sha}" =~ ^[0-9a-f]{40}$ ]] || fail "cannot resolve ${gitops_repo} main"
+
+build_dir="${repo_root}/build"
+gitops_dir="${build_dir}/gitops-src"
+rm -rf "${gitops_dir}"
+mkdir -p "${gitops_dir}"
+git -C "${gitops_dir}" init --quiet
+git -C "${gitops_dir}" fetch --quiet --depth 1 "${gitops_repo}" "${gitops_sha}" \
+    || fail "cannot fetch ${gitops_repo}@${gitops_sha}"
+git -C "${gitops_dir}" checkout --quiet FETCH_HEAD
+echo "build-iso: kairos-gitops@${gitops_sha}"
+
+# Contract version: dispatch.sh and the cluster's install-extract.list must agree.
+iso_schema="$(sed -n 's/^BOOTSTRAP_SCHEMA_VERSION=\([0-9][0-9]*\)$/\1/p' "${repo_root}/iso/dispatch.sh")"
+list_file="${gitops_dir}/clusters/${cluster}/node-ops/install-extract.list"
+[[ -f "${list_file}" ]] || fail "clusters/${cluster}/node-ops/install-extract.list missing in ${gitops_repo}@${gitops_sha}"
+list_schema="$(sed -n 's/^#[[:space:]]*BOOTSTRAP_SCHEMA_VERSION=\([0-9][0-9]*\)[[:space:]]*$/\1/p' "${list_file}")"
+[[ -n "${iso_schema}" && "${iso_schema}" == "${list_schema}" ]] \
+    || fail "BOOTSTRAP_SCHEMA_VERSION mismatch (dispatch.sh: ${iso_schema:-none}, install-extract.list: ${list_schema:-none})"
+
+# Exactly one upgrade round per cluster (kairos-gitops ADR 0018); its image
+# carries the Kairos, Hadron and k3s versions.
+round_files=()
+for file in "${gitops_dir}/clusters/${cluster}/upgrades/"*.yaml; do
+    [[ -f "${file}" ]] || continue
+    [[ "$(yq eval '.kind' "${file}")" == "NodeOpUpgrade" ]] && round_files+=("${file}")
+done
+[[ ${#round_files[@]} -eq 1 ]] \
+    || fail "expected exactly one NodeOpUpgrade in clusters/${cluster}/upgrades/, found ${#round_files[@]}"
+round_image="$(yq eval '.spec.image' "${round_files[0]}")"
+
+image_re='^([^:]+)/hadron:(v[0-9.]+)-standard-([a-z0-9]+)-generic-v([0-9.]+)-k3s-(v[0-9.]+-k3s[0-9]+)$'
+[[ "${round_image}" =~ ${image_re} ]] || fail "cannot read versions from the round image '${round_image}'"
+image_registry="${BASH_REMATCH[1]}"
+HADRON_VERSION="${BASH_REMATCH[2]}"
+ARCH="${ARCH:-${BASH_REMATCH[3]}}"
+KAIROS_VERSION="${BASH_REMATCH[4]}"
+K8S_VERSION="${BASH_REMATCH[5]}"
+K8S_DISTRO="k3s"
 case "${ARCH}" in
     amd64 | arm64) ;;
     *) fail "unsupported ARCH '${ARCH}' (amd64 or arm64)" ;;
 esac
 
-KAIROS_VERSION="${KAIROS_VERSION:-4.8.0}"
-K8S_DISTRO="k3s"
-K8S_VERSION="${K8S_VERSION:-v1.36.6-k3s1}"
-HADRON_VERSION="${HADRON_VERSION:-v0.6.3}"
-
-# Kairos v4 publishes prebuilt images as the "hadron" flavor; the ubuntu
-# flavor repositories are no longer updated by the release pipeline.
-KAIROS_IMAGE="${KAIROS_IMAGE:-quay.io/kairos/hadron:${HADRON_VERSION}-standard-${ARCH}-generic-v${KAIROS_VERSION}-${K8S_DISTRO}-${K8S_VERSION}}"
+KAIROS_IMAGE="${image_registry}/hadron:${HADRON_VERSION}-standard-${ARCH}-generic-v${KAIROS_VERSION}-${K8S_DISTRO}-${K8S_VERSION}"
 AURORABOOT_IMAGE="${AURORABOOT_IMAGE:-quay.io/kairos/auroraboot:v4.8.0}"
 AGE_KEY_FILE="${AGE_KEY_FILE:-${repo_root}/.keys/${cluster}.agekey}"
 SOPS_VERSION="${SOPS_VERSION:-latest}"
 YQ_VERSION="${YQ_VERSION:-latest}"
 
 iso_name="kairos-${KAIROS_VERSION}-${ARCH}-${K8S_DISTRO}-${branch}-${cluster}.iso"
-config_repo_url="https://raw.githubusercontent.com/fam-melcher/kairos-configs"
+config_repo_slug="fam-melcher/kairos-configs"
+config_repo_url="https://raw.githubusercontent.com/${config_repo_slug}"
 
 # --- Preconditions ------------------------------------------------------------
 
@@ -124,14 +172,12 @@ detect_engine() {
     return 1
 }
 
-command -v curl > /dev/null || fail "curl not found"
 [[ -r "${AGE_KEY_FILE}" ]] || fail "age key not readable: ${AGE_KEY_FILE}"
 
 engine="$(detect_engine)" \
     || fail "no running container engine found (tried: docker, podman, nerdctl)"
 echo "build-iso: container engine: ${engine}"
 
-build_dir="${repo_root}/build"
 overlay_dir="${build_dir}/overlay/dispatch"
 
 # The overlay is fully generated — rebuild it from scratch on every run.
@@ -140,39 +186,32 @@ mkdir -p "${overlay_dir}"
 
 # --- Cilium bootstrap manifest (ADR 0019) -------------------------------------
 
-for tool in git kustomize helm yq; do
-    command -v "${tool}" > /dev/null 2>&1 || fail "${tool} not found (needed to render the Cilium manifest)"
-done
-
-GITOPS_REF="${GITOPS_REF:-main}"
-gitops_repo="$(yq eval '.values.gitops-repo' "${repo_root}/clusters/${cluster}/config/11-cluster.yaml")"
-[[ -n "${gitops_repo}" && "${gitops_repo}" != "null" ]] \
-    || fail "gitops-repo missing in clusters/${cluster}/config/11-cluster.yaml"
-
-gitops_dir="${build_dir}/gitops-src"
-rm -rf "${gitops_dir}"
-git clone --quiet --depth 1 --branch "${GITOPS_REF}" "${gitops_repo}" "${gitops_dir}" \
-    || fail "cannot clone ${gitops_repo} at ${GITOPS_REF}"
+[[ -d "${gitops_dir}/clusters/${cluster}/apps/cilium" ]] \
+    || fail "no Cilium app for ${cluster} in ${gitops_repo}@${gitops_sha}"
 [[ -x "${gitops_dir}/scripts/render-cilium.sh" ]] \
-    || fail "scripts/render-cilium.sh missing in ${gitops_repo}@${GITOPS_REF}"
+    || fail "scripts/render-cilium.sh missing in ${gitops_repo}@${gitops_sha}"
+"${gitops_dir}/scripts/render-cilium.sh" "${cluster}" > "${overlay_dir}/cilium.yaml" \
+    || fail "Cilium render failed"
+[[ -s "${overlay_dir}/cilium.yaml" ]] || fail "Cilium render is empty"
+chmod 0644 "${overlay_dir}/cilium.yaml"
+echo "${gitops_sha}" > "${overlay_dir}/cilium.sha"
+echo "build-iso: Cilium manifest rendered from ${gitops_repo}@${gitops_sha}"
 
-gitops_sha="$(git -C "${gitops_dir}" rev-parse HEAD)"
-if [[ -d "${gitops_dir}/clusters/${cluster}/apps/cilium" ]]; then
-    "${gitops_dir}/scripts/render-cilium.sh" "${cluster}" > "${overlay_dir}/cilium.yaml" \
-        || fail "Cilium render failed"
-    [[ -s "${overlay_dir}/cilium.yaml" ]] || fail "Cilium render is empty"
-    chmod 0644 "${overlay_dir}/cilium.yaml"
-    echo "${gitops_sha}" > "${overlay_dir}/cilium.sha"
-    echo "build-iso: Cilium manifest rendered from ${gitops_repo}@${gitops_sha}"
-else
-    # No Cilium app for this cluster: the ISO can join nodes, but the
-    # dispatcher refuses a genesis install.
-    echo "build-iso: WARNING: no Cilium app for ${cluster} in ${gitops_repo}@${gitops_sha}; genesis installs will fail"
-fi
+# --- Argo CD bootstrap pin (ADR 0020) ----------------------------------------
+
+argocd_version="$(yq eval '.spec.source.targetRevision' "${gitops_dir}/clusters/${cluster}/apps/argocd/version-patch.yaml")"
+[[ "${argocd_version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || fail "no Argo CD version in clusters/${cluster}/apps/argocd/version-patch.yaml (got '${argocd_version}')"
+argocd_manifest="${build_dir}/argocd-install-${argocd_version}.yaml"
+curl -fsSL "https://raw.githubusercontent.com/argoproj/argo-cd/${argocd_version}/manifests/install.yaml" \
+    -o "${argocd_manifest}" || fail "cannot download the Argo CD ${argocd_version} install manifest"
+{
+    echo "ARGOCD_VERSION=${argocd_version}"
+    echo "ARGOCD_INSTALL_SHA256=$(shasum -a 256 "${argocd_manifest}" | awk '{print $1}')"
+} > "${overlay_dir}/argocd.env"
+echo "build-iso: Argo CD bootstrap pinned to ${argocd_version}"
 
 # --- Static sops binary (cached in build/, checksum-verified) -----------------
-
-command -v yq > /dev/null 2>&1 || fail "yq not found (needed on the build machine — https://github.com/mikefarah/yq)"
 
 if [[ "${SOPS_VERSION}" == "latest" ]]; then
     SOPS_VERSION="$(curl -fsSL https://api.github.com/repos/getsops/sops/releases/latest \
@@ -244,6 +283,7 @@ actual="$(shasum -a 256 "${build_dir}/${yq_asset}-${YQ_VERSION}" | awk '{print $
 # --- Assemble overlays and cloud-config ---------------------------------------
 
 install -m 0755 "${repo_root}/iso/dispatch.sh" "${overlay_dir}/dispatch.sh"
+install -m 0644 "${repo_root}/iso/bootstrap-lib.sh" "${overlay_dir}/bootstrap-lib.sh"
 install -m 0755 "${build_dir}/${sops_asset}" "${overlay_dir}/sops"
 install -m 0755 "${build_dir}/${yq_asset}-${YQ_VERSION}" "${overlay_dir}/yq"
 install -m 0600 "${AGE_KEY_FILE}" "${overlay_dir}/cluster.agekey"
@@ -251,6 +291,11 @@ install -m 0600 "${AGE_KEY_FILE}" "${overlay_dir}/cluster.agekey"
 cat > "${overlay_dir}/dispatch.env" <<EOF
 CONFIG_BASE_URL="${config_repo_url}/${branch}"
 CLUSTER="${cluster}"
+CONFIG_REPO="${config_repo_slug}"
+GITOPS_REPO="${gitops_slug}"
+ISO_IMAGE="${KAIROS_IMAGE}"
+ISO_K3S_VERSION="${K8S_VERSION}"
+GITOPS_BUILD_SHA="${gitops_sha}"
 EOF
 
 cp "${repo_root}/iso/bootstrap.yaml" "${build_dir}/bootstrap.yaml"

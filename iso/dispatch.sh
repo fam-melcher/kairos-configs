@@ -28,6 +28,11 @@ fail() {
 command -v curl > /dev/null 2>&1 || fail "curl not found in live system"
 command -v openssl > /dev/null 2>&1 || fail "openssl not found in live system"
 [ -x "${script_dir}/yq" ] || fail "yq not found in overlay"
+[ -r "${script_dir}/bootstrap-lib.sh" ] || fail "bootstrap-lib.sh missing from overlay"
+
+# Version of the install-extract contract (ADR 0020). Must equal the
+# BOOTSTRAP_SCHEMA_VERSION header of kairos-gitops's install-extract.list.
+BOOTSTRAP_SCHEMA_VERSION=1
 
 # probe <url> <output-file> — single silent attempt, used while polling for
 # a configuration that may not exist yet (a 404 is expected, not an error).
@@ -82,12 +87,17 @@ fetch() {
 [ -r "${uuid_file}" ] || fail "cannot read ${uuid_file}"
 [ -r "${script_dir}/dispatch.env" ] || fail "dispatch.env missing from overlay"
 
-# Provides CONFIG_BASE_URL and CLUSTER, written at ISO build time.
+# Provides CONFIG_BASE_URL, CLUSTER, CONFIG_REPO, GITOPS_REPO and
+# ISO_K3S_VERSION, written at ISO build time (GITOPS_BUILD_SHA is optional).
 # shellcheck source=/dev/null
 . "${script_dir}/dispatch.env"
 
 [ -n "${CONFIG_BASE_URL:-}" ] || fail "CONFIG_BASE_URL not set in dispatch.env"
 [ -n "${CLUSTER:-}" ] || fail "CLUSTER not set in dispatch.env"
+[ -n "${CONFIG_REPO:-}" ] || fail "CONFIG_REPO not set in dispatch.env"
+[ -n "${GITOPS_REPO:-}" ] || fail "GITOPS_REPO not set in dispatch.env"
+[ -n "${ISO_IMAGE:-}" ] || fail "ISO_IMAGE not set in dispatch.env"
+[ -n "${ISO_K3S_VERSION:-}" ] || fail "ISO_K3S_VERSION not set in dispatch.env"
 
 # Branch = last path segment of the config URL; shown so an operator can
 # tell at a glance which stage/cluster combination this ISO serves.
@@ -128,9 +138,33 @@ until probe "${list_url}" "${list_file}"; do
     sleep 60
 done
 
-mkdir -p "${oem_dir}"
-
 yq="${script_dir}/yq"
+# shellcheck source=iso/bootstrap-lib.sh
+. "${script_dir}/bootstrap-lib.sh"
+
+# Pin both repositories to one commit each for the rest of the install
+# (ADR 0020). Polling above stays on the branch URL.
+config_sha="$(resolve_sha "${CONFIG_REPO}" "${branch}")" \
+    || fail "cannot resolve ${CONFIG_REPO}@${branch}"
+gitops_sha="$(resolve_sha "${GITOPS_REPO}" main)" \
+    || fail "cannot resolve ${GITOPS_REPO}@main"
+cfg_url="https://raw.githubusercontent.com/${CONFIG_REPO}/${config_sha}"
+gitops_url="https://raw.githubusercontent.com/${GITOPS_REPO}/${gitops_sha}"
+echo "dispatch: ${CONFIG_REPO}@${config_sha}, ${GITOPS_REPO}@${gitops_sha}"
+echo "dispatch: ISO built against ${GITOPS_REPO}@${GITOPS_BUILD_SHA:-unknown}"
+[ "${GITOPS_BUILD_SHA:-}" = "${gitops_sha}" ] \
+    || echo "dispatch: WARNING: ${GITOPS_REPO} main moved since the ISO was built (${GITOPS_BUILD_SHA:-unknown} -> ${gitops_sha}); the install uses the newer commit" >&2
+
+# Everything is staged in temp directories. Only after the role discovery
+# and the skew gate does it move into ${oem_dir}, so a failed dispatch
+# leaves nothing behind. The NodeOp payloads are extracted first.
+stage_dir="$(mktemp -d)"
+extract_dir="$(mktemp -d)"
+extract_nodeops "${gitops_url}" "${CLUSTER}" "${extract_dir}"
+
+# The node list is read again at the pinned commit.
+fetch "${cfg_url}/clusters/${CLUSTER}/nodes/${node_id}/fragments.list" "${list_file}" \
+    || fail "failed to fetch fragments.list at ${config_sha}"
 
 # stage_cluster_values <values-yaml> — the cluster's 11-cluster.yaml is
 # pure data (ADR 0013): a `values:` map, read with yq instead of ad-hoc
@@ -181,7 +215,7 @@ stage_cluster_values() {
             | .stages.initramfs[0].files[0].group = 0
             | .stages.initramfs[0].files[0].content = strenv(CLUSTER_ENV_CONTENT)
         '
-    } > "${oem_dir}/11-cluster.yaml"
+    } > "${stage_dir}/11-cluster.yaml"
 
     echo "dispatch: staged cluster values ($(printf '%s' "${_env}" | tr '\n' ' '))"
 }
@@ -194,18 +228,52 @@ while IFS= read -r fragment; do
     echo "dispatch: fetching ${fragment}"
     if [ "$(basename "${fragment}")" = "11-cluster.yaml" ]; then
         values_file="$(mktemp)"
-        fetch "${CONFIG_BASE_URL}/${fragment}" "${values_file}" \
+        fetch "${cfg_url}/${fragment}" "${values_file}" \
             || fail "failed to fetch ${fragment}"
         stage_cluster_values "${values_file}"
         rm -f "${values_file}"
         continue
     fi
-    fetch "${CONFIG_BASE_URL}/${fragment}" "${oem_dir}/$(basename "${fragment}")" \
+    fetch "${cfg_url}/${fragment}" "${stage_dir}/$(basename "${fragment}")" \
         || fail "failed to fetch ${fragment}"
 done < "${list_file}"
 rm -f "${list_file}"
 
 [ -n "${vip}" ] || fail "11-cluster.yaml not staged — fragments.list must list the cluster values fragment"
+
+# stage_file_fragment <oem-file> <stage-name> <path> <mode> <content> —
+# cloud-config fragment writing one file in initramfs, built with yq like
+# the cluster values above. The fragment may hold a secret, so it is created
+# with mode 0600.
+stage_file_fragment() {
+    _umask="$(umask)"
+    umask 077
+    {
+        echo "#cloud-config"
+        echo "# Generated by dispatch.sh (ADR 0020)."
+        FILE_PATH="${3}" FILE_MODE="${4}" FILE_CONTENT="${5}" STAGE_NAME="${2}" "${yq}" eval --null-input '
+            .stages.initramfs[0].name = strenv(STAGE_NAME)
+            | .stages.initramfs[0].files[0].path = strenv(FILE_PATH)
+            | .stages.initramfs[0].files[0].permissions = (strenv(FILE_MODE) | from_yaml)
+            | .stages.initramfs[0].files[0].owner = 0
+            | .stages.initramfs[0].files[0].group = 0
+            | .stages.initramfs[0].files[0].content = strenv(FILE_CONTENT)
+        '
+    } > "${stage_dir}/${1}"
+    umask "${_umask}"
+}
+
+# decrypt_secret <repo-path> <key> — fetch a SOPS file at the pinned commit
+# and decrypt it with the cluster age key. Secrets never come from the
+# cluster itself (ADR 0020).
+decrypt_secret() {
+    _sf="$(mktemp)"
+    fetch "${cfg_url}/${1}" "${_sf}" || fail "failed to fetch ${1}"
+    SOPS_AGE_KEY_FILE="${script_dir}/cluster.agekey" \
+        "${script_dir}/sops" -d --input-type yaml --output-type yaml \
+        --extract "[\"${2}\"]" "${_sf}" || fail "failed to decrypt ${1}"
+    rm -f "${_sf}"
+}
 
 # --- Bootstrap role discovery (ADR 0011) -------------------------------
 #
@@ -225,7 +293,7 @@ rm -f "${list_file}"
 
 join_fragment="configs/cluster/13-join.yaml"
 join_file="$(mktemp)"
-fetch "${CONFIG_BASE_URL}/${join_fragment}" "${join_file}" \
+fetch "${cfg_url}/${join_fragment}" "${join_file}" \
     || fail "failed to fetch ${join_fragment}"
 
 echo "dispatch: probing for existing cluster at https://${vip}:6443 (expecting DNS SAN ${dns_name})"
@@ -264,7 +332,7 @@ while [ "${attempt}" -le "${attempts}" ]; do
         echo "dispatch: join — certificate SANs matched on attempt ${attempt}/${attempts}"
         role_fragment="configs/roles/10-server-join.yaml"
         role_label="join (existing cluster found at ${vip})"
-        mv "${join_file}" "${oem_dir}/$(basename "${join_fragment}")"
+        mv "${join_file}" "${stage_dir}/$(basename "${join_fragment}")"
         break
     fi
     echo "dispatch: no cluster answer on attempt ${attempt}/${attempts}"
@@ -281,7 +349,7 @@ if [ -z "${role_fragment}" ]; then
     # ArgoCD bootstrap (ADR 0015): genesis-only, mirrors the join_fragment
     # fetch pattern above but for the opposite branch.
     argocd_fragment="configs/roles/16-argocd.yaml"
-    fetch "${CONFIG_BASE_URL}/${argocd_fragment}" "${oem_dir}/$(basename "${argocd_fragment}")" \
+    fetch "${cfg_url}/${argocd_fragment}" "${stage_dir}/$(basename "${argocd_fragment}")" \
         || fail "failed to fetch ${argocd_fragment}"
 
     # Cilium bootstrap (ADR 0019): the manifest is rendered at ISO build and
@@ -301,34 +369,102 @@ if [ -z "${role_fragment}" ]; then
             '          group: 0' \
             '          content: |'
         sed 's/^/            /' "${script_dir}/cilium.yaml"
-    } > "${oem_dir}/15-cilium-bootstrap.yaml"
+    } > "${stage_dir}/15-cilium-bootstrap.yaml"
     echo "dispatch: staged Cilium bootstrap manifest ($(wc -c < "${script_dir}/cilium.yaml") bytes, kairos-gitops@$(cat "${script_dir}/cilium.sha" 2> /dev/null || echo unknown))"
+
+    # Argo CD pin (read from kairos-gitops at ISO build) and the read-only
+    # token of the join skew gate, which 16-argocd.yaml turns into a Secret.
+    [ -s "${script_dir}/argocd.env" ] || fail "argocd.env missing or empty in overlay"
+    stage_file_fragment 16-argocd-pin.yaml "Argo CD bootstrap pin" \
+        /etc/kairos-cluster/argocd.env 0644 "$(cat "${script_dir}/argocd.env")"
+    join_check_token="$(decrypt_secret "clusters/${CLUSTER}/secrets/join-check-token.sops.yaml" token)" \
+        || exit 1
+    stage_file_fragment 31-join-check.yaml "Join check token" \
+        /etc/kairos-cluster/join-check.env 0600 "JOIN_CHECK_TOKEN=${join_check_token}"
+    echo "dispatch: staged the Argo CD pin and the join-check token"
 fi
 
 echo "dispatch: fetching ${role_fragment}"
-fetch "${CONFIG_BASE_URL}/${role_fragment}" "${oem_dir}/$(basename "${role_fragment}")" \
+fetch "${cfg_url}/${role_fragment}" "${stage_dir}/$(basename "${role_fragment}")" \
     || fail "failed to fetch ${role_fragment}"
 # --- end bootstrap role discovery --------------------------------------
 
+# --- k3s skew gate (ADR 0020), joins only ------------------------------
+#
+# A joining server must not be further from the running API servers than
+# one minor. The node list comes from the API with a read-only token that is
+# decrypted from the repository like every other secret; it is never read
+# from the cluster. Genesis has no cluster to ask and skips this.
+if [ "${role_fragment}" = "configs/roles/10-server-join.yaml" ]; then
+    join_check_token="$(decrypt_secret "clusters/${CLUSTER}/secrets/join-check-token.sops.yaml" token)" \
+        || exit 1
+    ca_file="$(mktemp)"
+    curl -ksS --connect-timeout 4 --max-time 8 "https://${vip}:6443/cacerts" -o "${ca_file}" \
+        || fail "skew gate: cannot fetch the cluster CA"
+    ca_want=""
+    ca_hash_file="$(mktemp)"
+    if probe "${cfg_url}/clusters/${CLUSTER}/config/ca-hash" "${ca_hash_file}"; then
+        ca_want="$(tr -d '[:space:]' < "${ca_hash_file}")"
+    fi
+    rm -f "${ca_hash_file}"
+    if [ -n "${ca_want}" ]; then
+        [ "$(sha256sum "${ca_file}" | cut -d' ' -f1)" = "${ca_want}" ] \
+            || fail "skew gate: cluster CA does not match clusters/${CLUSTER}/config/ca-hash"
+        tls_args="--cacert ${ca_file}"
+    else
+        echo "dispatch: WARNING: no CA hash committed for ${CLUSTER}; accepting the unverified API certificate (token scope: get/list nodes)"
+        tls_args="-k"
+    fi
+    nodes_file="$(mktemp)"
+    # shellcheck disable=SC2086
+    curl -fsS ${tls_args} --connect-timeout 4 --max-time 15 \
+        -H "Authorization: Bearer ${join_check_token}" \
+        "https://${vip}:6443/api/v1/nodes?labelSelector=node-role.kubernetes.io%2Fcontrol-plane" \
+        -o "${nodes_file}" \
+        || fail "skew gate: node list request failed (API or token problem)"
+    skew_gate "${nodes_file}" "${ISO_K3S_VERSION:-}" "$(date +%s)" 900
+    rm -f "${nodes_file}" "${ca_file}"
+
+    # The ISO may lag behind the current upgrade round; that only warns.
+    round_dir="${gitops_url}/clusters/${CLUSTER}/upgrades"
+    round_k="$(mktemp)"
+    round_f="$(mktemp)"
+    if probe "${round_dir}/kustomization.yaml" "${round_k}"; then
+        round_file="$("${yq}" eval '.resources[] | select(. != "namespace.yaml")' "${round_k}")"
+        if [ "$(printf '%s\n' "${round_file}" | grep -c .)" = "1" ] && probe "${round_dir}/${round_file}" "${round_f}"; then
+            round_image="$("${yq}" eval '.spec.image' "${round_f}")"
+            [ "${round_image}" = "${ISO_IMAGE:-}" ] \
+                || echo "dispatch: WARNING: this ISO is ${ISO_IMAGE:-}, the current upgrade round targets ${round_image}"
+        fi
+    fi
+    rm -f "${round_k}" "${round_f}"
+fi
+# --- end k3s skew gate -------------------------------------------------
+
 # Inject the cluster token: fetch the encrypted secret, decrypt it with the
 # cluster age key from the overlay, stage it as the last fragment.
-token_file="$(mktemp)"
-fetch "${CONFIG_BASE_URL}/clusters/${CLUSTER}/secrets/k3s-token.sops.yaml" "${token_file}" \
-    || fail "failed to fetch k3s token secret"
+token="$(decrypt_secret "clusters/${CLUSTER}/secrets/k3s-token.sops.yaml" k3s_token)" \
+    || exit 1
 
-token="$(SOPS_AGE_KEY_FILE="${script_dir}/cluster.agekey" \
-    "${script_dir}/sops" -d --input-type yaml --output-type yaml \
-    --extract '["k3s_token"]' "${token_file}")" \
-    || fail "failed to decrypt k3s token"
-rm -f "${token_file}"
-
+_umask="$(umask)"
 umask 077
-cat > "${oem_dir}/30-k3s-token.yaml" <<EOF
+cat > "${stage_dir}/30-k3s-token.yaml" <<EOF
 #cloud-config
 k3s:
   env:
     K3S_TOKEN: "${token}"
 EOF
+umask "${_umask}"
+
+# Every check passed; only now does anything reach /oem.
+for _payload in "${extract_dir}"/*.yaml; do
+    [ ! -e "${stage_dir}/$(basename "${_payload}")" ] \
+        || fail "$(basename "${_payload}") collides with a staged fragment"
+done
+mkdir -p "${oem_dir}"
+mv "${stage_dir}"/* "${oem_dir}/"
+mv "${extract_dir}"/*.yaml "${oem_dir}/"
+rmdir "${stage_dir}" "${extract_dir}"
 
 echo "dispatch: configuration for ${node_id} staged in ${oem_dir}"
 
