@@ -1,6 +1,6 @@
 # 0018 — Cluster-critical settings at install time
 
-- Status: Accepted
+- Status: Accepted (amended 2026-12-11)
 - Date: 2026-12-09
 
 ## Context
@@ -44,31 +44,31 @@ NodeOps only, so each setting has one source.
 
 In the install config (this repo):
 
-- `configs/roles/10-server-init.yaml` and `10-server-join.yaml`: initramfs
-  stages writing `96-secrets-encryption.yaml` and `97-cilium.yaml` under
-  `/etc/rancher/k3s/config.yaml.d/`. The content is byte-identical to what the
-  NodeOps `k3s-secrets-encryption` and `k3s-cilium` write.
 - `configs/base/00-base.yaml`: `install.ephemeral_mounts: ["/usr/libexec"]`.
   kairos-agent then writes an equivalent `/oem/10_user_custom_mounts.yaml`,
   with the value unquoted; the NodeOp's preflight accepts both forms
   (`kairos-gitops` ADR 0019).
 
-In NodeOps only (`kairos-gitops`): OIDC, pod security, hardening, the
-secrets-encryption `/oem` marker write, and the persistent upgrade rounds.
+Everything else in `kairos-gitops` NodeOps. Amended 2026-12-11: the installer
+no longer carries copies of the k3s drop-ins (`96-secrets-encryption.yaml`,
+`97-cilium.yaml`). It extracts the listed NodeOps from `kairos-gitops` into
+`/oem` ([ADR 0020](0020-install-extract-schema-and-skew-gate.md)), so the
+NodeOp is the only writer and the two copies cannot drift.
 
-The ISO's image follows the current `kairos-gitops` upgrade round, so a fresh
-node is already on the target version and the persistent upgrade round skips
-it.
+The ISO's image is read from the cluster's single upgrade round in
+`kairos-gitops` at build time (amended 2026-12-11: no version defaults in
+`build-iso.sh` any more), so a fresh node is already on the target version and
+the persistent upgrade round skips it.
 
 ## Consequences
 
 - A freshly installed server can join the running cluster.
 - Building a new cluster (the first server) needs a CNI before Argo CD; see
   [ADR 0019](0019-cilium-bootstrap-at-genesis.md).
-- A fresh node still gets one NodeOp reboot (OIDC, pod security, hardening,
-  the secrets-encryption `/oem` marker write). Accepted, same as before.
-- Bumping the image in `scripts/build-iso.sh` is part of every upgrade round.
-- The two writers of the drop-in files must stay identical.
+- A fresh node skips the extracted NodeOps (their preflights see the files)
+  and gets no NodeOp reboot. Before the amendment it got one.
+- An ISO is rebuilt after every upgrade round; the build reads the new image
+  itself. A stale ISO is stopped by the skew gate (ADR 0020).
 - Kairos 4.4 and later bring install-time changes the node now inherits: CIS
   hardening defaults (account lockout including root after 5 failed logins,
   umask 027, auditd) and `/tmp` and `/dev/shm` mounted `noexec`. Checked: the
