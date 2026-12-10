@@ -132,3 +132,10 @@ in fact required for that path to exist at all; the actual protection
 this whole ADR cares about — not clobbering a live, in-cluster change —
 only applies to fragments rendering into real persistent storage, which
 `11-cluster.yaml` does not do.
+
+## Amendment 2026-12-11
+
+`configs/cluster/15-kube-vip.yaml` was replaced by the `kube-vip-boot-render`
+NodeOp in `kairos-gitops` (its ADR 0030), which renders the manifest at every
+boot from Git, and was removed from this repository. The references to
+`15-kube-vip.yaml` above describe the state before this change.
