@@ -80,3 +80,12 @@ kube-vip now gets `KUBERNETES_SERVICE_HOST=127.0.0.1` and
 `KUBERNETES_SERVICE_PORT=6443`, so it checks only its own node's API server.
 This works because the pod runs with `hostNetwork: true` and the k3s serving
 certificate includes 127.0.0.1.
+
+## Amendment 2026-12-11
+
+The manifest is no longer rendered here. The `kube-vip-boot-render` NodeOp in
+`kairos-gitops` (its ADR 0030) writes the cloud-config that renders it at
+every boot, and the installer stages that NodeOp's payload
+([ADR 0020](0020-install-extract-schema-and-skew-gate.md)).
+`configs/cluster/15-kube-vip.yaml` is removed; the earlier references to
+`15-kube-vip.yaml` above describe the state before this change.

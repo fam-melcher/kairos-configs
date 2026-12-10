@@ -15,7 +15,7 @@ clusters/<name>/
 once, in `config/11-cluster.yaml` — a pure data file (`values: {vip, dns,
 …}`). The installer's dispatcher converts the scalars generically to
 `/etc/kairos-cluster/cluster.env` on the node; everything that needs them
-(tls-san drop-in, join target, kube-vip manifest) renders from there via
+(tls-san drop-in, join target) renders from there via
 the shared renderers in `configs/cluster/`. Changing a VIP is a one-line
 edit.
 

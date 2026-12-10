@@ -181,7 +181,7 @@ fetch "${cfg_url}/clusters/${CLUSTER}/nodes/${node_id}/fragments.list" "${list_f
 # cluster.env would simply not exist after the first reboot if this only
 # ran once. Re-rendering it every boot from the same frozen install-time
 # values is harmless — it always reproduces the same content — and it is
-# the *downstream* consumers (tls-san, join target, kube-vip, ArgoCD),
+# the *downstream* consumers (tls-san, join target, ArgoCD),
 # which render into real persistent paths, that guard themselves against
 # re-running past their own first boot.
 stage_cluster_values() {
