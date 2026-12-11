@@ -19,6 +19,8 @@ install:
   # accidental reinstall when the boot medium is still attached.
   reboot: false
   poweroff: true
+  # Kairos >= 4.4 no longer persists /usr/libexec; the kubelet needs it writable.
+  ephemeral_mounts: ["/usr/libexec"]
 
 # Keep the immutable design honest: no interactive changes on the host.
 stages:

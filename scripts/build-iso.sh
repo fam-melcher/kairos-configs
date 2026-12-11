@@ -41,6 +41,10 @@
 #                     build time so fixes arrive automatically; pin for
 #                     reproducible builds)
 #   YQ_VERSION        yq release to bundle (default: latest, same tradeoff)
+#   GITOPS_REF        branch or tag of the cluster's gitops repo to render the
+#                     Cilium bootstrap manifest from (default: main)
+#
+# Build machine needs kustomize, helm and yq for the Cilium render (ADR 0019).
 
 set -euo pipefail
 
@@ -87,15 +91,15 @@ case "${ARCH}" in
     *) fail "unsupported ARCH '${ARCH}' (amd64 or arm64)" ;;
 esac
 
-KAIROS_VERSION="${KAIROS_VERSION:-4.1.2}"
+KAIROS_VERSION="${KAIROS_VERSION:-4.8.0}"
 K8S_DISTRO="k3s"
-K8S_VERSION="${K8S_VERSION:-v1.35.5-k3s1}"
-HADRON_VERSION="${HADRON_VERSION:-v0.4.0}"
+K8S_VERSION="${K8S_VERSION:-v1.36.6-k3s1}"
+HADRON_VERSION="${HADRON_VERSION:-v0.6.3}"
 
 # Kairos v4 publishes prebuilt images as the "hadron" flavor; the ubuntu
 # flavor repositories are no longer updated by the release pipeline.
 KAIROS_IMAGE="${KAIROS_IMAGE:-quay.io/kairos/hadron:${HADRON_VERSION}-standard-${ARCH}-generic-v${KAIROS_VERSION}-${K8S_DISTRO}-${K8S_VERSION}}"
-AURORABOOT_IMAGE="${AURORABOOT_IMAGE:-quay.io/kairos/auroraboot:v0.25.2}"
+AURORABOOT_IMAGE="${AURORABOOT_IMAGE:-quay.io/kairos/auroraboot:v4.8.0}"
 AGE_KEY_FILE="${AGE_KEY_FILE:-${repo_root}/.keys/${cluster}.agekey}"
 SOPS_VERSION="${SOPS_VERSION:-latest}"
 YQ_VERSION="${YQ_VERSION:-latest}"
@@ -133,6 +137,38 @@ overlay_dir="${build_dir}/overlay/dispatch"
 # The overlay is fully generated — rebuild it from scratch on every run.
 rm -rf "${build_dir}/overlay"
 mkdir -p "${overlay_dir}"
+
+# --- Cilium bootstrap manifest (ADR 0019) -------------------------------------
+
+for tool in git kustomize helm yq; do
+    command -v "${tool}" > /dev/null 2>&1 || fail "${tool} not found (needed to render the Cilium manifest)"
+done
+
+GITOPS_REF="${GITOPS_REF:-main}"
+gitops_repo="$(yq eval '.values.gitops-repo' "${repo_root}/clusters/${cluster}/config/11-cluster.yaml")"
+[[ -n "${gitops_repo}" && "${gitops_repo}" != "null" ]] \
+    || fail "gitops-repo missing in clusters/${cluster}/config/11-cluster.yaml"
+
+gitops_dir="${build_dir}/gitops-src"
+rm -rf "${gitops_dir}"
+git clone --quiet --depth 1 --branch "${GITOPS_REF}" "${gitops_repo}" "${gitops_dir}" \
+    || fail "cannot clone ${gitops_repo} at ${GITOPS_REF}"
+[[ -x "${gitops_dir}/scripts/render-cilium.sh" ]] \
+    || fail "scripts/render-cilium.sh missing in ${gitops_repo}@${GITOPS_REF}"
+
+gitops_sha="$(git -C "${gitops_dir}" rev-parse HEAD)"
+if [[ -d "${gitops_dir}/clusters/${cluster}/apps/cilium" ]]; then
+    "${gitops_dir}/scripts/render-cilium.sh" "${cluster}" > "${overlay_dir}/cilium.yaml" \
+        || fail "Cilium render failed"
+    [[ -s "${overlay_dir}/cilium.yaml" ]] || fail "Cilium render is empty"
+    chmod 0644 "${overlay_dir}/cilium.yaml"
+    echo "${gitops_sha}" > "${overlay_dir}/cilium.sha"
+    echo "build-iso: Cilium manifest rendered from ${gitops_repo}@${gitops_sha}"
+else
+    # No Cilium app for this cluster: the ISO can join nodes, but the
+    # dispatcher refuses a genesis install.
+    echo "build-iso: WARNING: no Cilium app for ${cluster} in ${gitops_repo}@${gitops_sha}; genesis installs will fail"
+fi
 
 # --- Static sops binary (cached in build/, checksum-verified) -----------------
 
