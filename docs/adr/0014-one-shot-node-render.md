@@ -101,3 +101,10 @@ fragments rely on exactly this). Reusing it here — self-deleting after
 one render — needs no new concept, only a stop condition on stages that
 were unconditionally recurring for no reason once the node they seed is
 up.
+
+## Amendment 2026-12-11
+
+`configs/cluster/15-kube-vip.yaml` was replaced by the `kube-vip-boot-render`
+NodeOp in `kairos-gitops` (its ADR 0030), which renders the manifest at every
+boot from Git, and was removed from this repository. The references to
+`15-kube-vip.yaml` above describe the state before this change.
