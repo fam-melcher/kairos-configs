@@ -15,30 +15,5 @@ k3s:
     - --disable=traefik
     - --disable=servicelb
 
-# kairos-gitops NodeOps k3s-secrets-encryption and k3s-cilium write the
-# same files; keep them identical.
-stages:
-  initramfs:
-    - name: "write k3s secrets encryption config"
-      commands:
-        - mkdir -p /etc/rancher/k3s/config.yaml.d
-      files:
-        - path: /etc/rancher/k3s/config.yaml.d/96-secrets-encryption.yaml
-          permissions: 0600
-          owner: 0
-          group: 0
-          content: |
-            secrets-encryption: true
-            secrets-encryption-provider: secretbox
-    - name: "write k3s cilium config"
-      commands:
-        - mkdir -p /etc/rancher/k3s/config.yaml.d
-      files:
-        - path: /etc/rancher/k3s/config.yaml.d/97-cilium.yaml
-          permissions: 0600
-          owner: 0
-          group: 0
-          content: |
-            flannel-backend: none
-            disable-network-policy: true
-            disable-kube-proxy: true
+# The secrets-encryption and Cilium k3s drop-ins come from the extracted
+# NodeOps (ADR 0020), not from this file.

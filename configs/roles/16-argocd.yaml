@@ -93,15 +93,60 @@ stages:
           kubectl -n kube-system wait --for=condition=Available deployment/cilium-operator --timeout=600s \
               || { echo "argocd bootstrap: cilium operator never became ready" >&2; exit 1; }
 
+          # Read-only token of the join skew gate (ADR 0020): no expiry, may
+          # only get/list nodes. Staged by the dispatcher.
+          . /etc/kairos-cluster/join-check.env
+          [ -n "${JOIN_CHECK_TOKEN:-}" ] \
+              || { echo "argocd bootstrap: join-check token missing" >&2; exit 1; }
+          printf '%s' "${JOIN_CHECK_TOKEN}" | grep -Eq '^[0-9a-f]{6}\.[0-9a-f]{16}$' \
+              || { echo "argocd bootstrap: join-check token is not <6 hex>.<16 hex>" >&2; exit 1; }
+          kubectl apply --server-side --force-conflicts -f - <<EOF \
+              || { echo "argocd bootstrap: join-check apply failed" >&2; exit 1; }
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: bootstrap-token-${JOIN_CHECK_TOKEN%%.*}
+            namespace: kube-system
+          type: bootstrap.kubernetes.io/token
+          stringData:
+            token-id: "${JOIN_CHECK_TOKEN%%.*}"
+            token-secret: "${JOIN_CHECK_TOKEN#*.}"
+            usage-bootstrap-authentication: "true"
+            auth-extra-groups: system:bootstrappers:join-check
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRole
+          metadata:
+            name: join-check
+          rules:
+            - apiGroups: [""]
+              resources: ["nodes"]
+              verbs: ["get", "list"]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRoleBinding
+          metadata:
+            name: join-check
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: join-check
+          subjects:
+            - apiGroup: rbac.authorization.k8s.io
+              kind: Group
+              name: system:bootstrappers:join-check
+          EOF
+
           kubectl create namespace argocd --dry-run=client -o yaml \
               | kubectl apply --server-side --force-conflicts -f -
 
-          # Pinned to the tag kairos-gitops's own "argocd" Application
-          # targets too (its version-patch.yaml, per cluster) — no version
-          # drift the instant self-management takes over. Checksum
-          # verified against the real published file before use.
-          argocd_install_url="https://raw.githubusercontent.com/argoproj/argo-cd/v3.4.5/manifests/install.yaml"
-          argocd_install_sha256="cdf6758b489d25641c2a1fd835642543aaa64fe530867d0136a83ddf3dafe456"
+          # Version and checksum come from kairos-gitops's version-patch.yaml,
+          # read at ISO build (ADR 0020); staged by the dispatcher.
+          . /etc/kairos-cluster/argocd.env
+          [ -n "${ARGOCD_VERSION:-}" ] && [ -n "${ARGOCD_INSTALL_SHA256:-}" ] \
+              || { echo "argocd bootstrap: /etc/kairos-cluster/argocd.env incomplete" >&2; exit 1; }
+          argocd_install_url="https://raw.githubusercontent.com/argoproj/argo-cd/${ARGOCD_VERSION}/manifests/install.yaml"
+          argocd_install_sha256="${ARGOCD_INSTALL_SHA256}"
           argocd_install_file="$(mktemp)"
           curl -fsSL "${argocd_install_url}" -o "${argocd_install_file}"
           echo "${argocd_install_sha256}  ${argocd_install_file}" | sha256sum -c - \

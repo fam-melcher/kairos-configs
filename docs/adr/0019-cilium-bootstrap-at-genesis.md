@@ -1,6 +1,6 @@
 # 0019 — Cilium bootstrap at genesis
 
-- Status: Accepted
+- Status: Accepted (amended 2026-12-11)
 - Date: 2026-12-09
 
 ## Context
@@ -30,8 +30,8 @@ second owner of the Cilium objects behind?
 
 ## Decision
 
-`scripts/build-iso.sh` clones the cluster's `gitops-repo` (value from
-`11-cluster.yaml`) at `GITOPS_REF` (default `main`) and runs its
+`scripts/build-iso.sh` resolves the cluster's `gitops-repo` (value from
+`11-cluster.yaml`) `main` to one commit, fetches that commit and runs its
 `scripts/render-cilium.sh`, which renders the chart version and values the
 Argo CD app uses. The result goes into the ISO overlay with the commit SHA.
 
@@ -49,9 +49,9 @@ git says.
 
 ## Consequences
 
-- A cluster without a Cilium app in kairos-gitops (today `k8s-dev`) still
-  gets an ISO for joining nodes; the build warns, and the dispatcher refuses a
-  genesis install.
+- A cluster without a Cilium app in kairos-gitops gets no ISO: the build
+  fails (amended 2026-12-11; it used to warn and refuse genesis later).
+  `k8s-dev` has the app now.
 - The ISO build needs `git`, `kustomize`, `helm` and `yq`, and network access to
   GitHub and the chart repository.
 - The bootstrap version is the repository state at ISO build time. Rebuild

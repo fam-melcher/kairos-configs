@@ -23,8 +23,9 @@ reference their replacement.
 | 0013 | [Single-source cluster values](0013-single-source-cluster-values.md) | Accepted (amended 2026-07-23) |
 | 0014 | [One-shot render of node-local cluster state](0014-one-shot-node-render.md) | Accepted |
 | 0015 | [ArgoCD bootstrap on the genesis node](0015-argocd-bootstrap.md) | Accepted |
-| 0018 | [Cluster-critical settings at install time](0018-cluster-critical-settings-at-install.md) | Accepted |
-| 0019 | [Cilium bootstrap at genesis](0019-cilium-bootstrap-at-genesis.md) | Accepted |
+| 0018 | [Cluster-critical settings at install time](0018-cluster-critical-settings-at-install.md) | Accepted (amended 2026-12-11) |
+| 0019 | [Cilium bootstrap at genesis](0019-cilium-bootstrap-at-genesis.md) | Accepted (amended 2026-12-11) |
+| 0020 | [Install-time extraction, schema version and k3s skew gate](0020-install-extract-schema-and-skew-gate.md) | Accepted |
 
 ## Creating a new ADR
 

@@ -46,6 +46,10 @@ secret material):
 scripts/build-iso.sh [branch]
 ```
 
+ISOs built before ADR 0020 must not be used any more: they install servers
+without the Cilium and secrets-encryption drop-ins and without kube-vip.
+Destroy them.
+
 ## Secrets
 
 No plaintext secrets, ever. Bootstrap secrets are SOPS/age-encrypted under
