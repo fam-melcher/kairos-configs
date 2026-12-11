@@ -67,3 +67,16 @@ kube-vip is the standard answer for a self-contained HA control plane
 without extra hardware. The manifest-based deployment matches kube-vip's
 official K3s documentation, keeps role assignment explicit, and avoids
 adopting the p2p stack solely for its side effect of installing kube-vip.
+
+## Amendment 2026-12-09
+
+kube-vip reaches the API server through the in-cluster Service address by
+default. With kube-proxy disabled, only Cilium translates that address. If
+Cilium fails, kube-vip loses its lease and the VIP drops, just when it is
+needed for repair. The Service also balances across all servers, so the VIP
+can stay on a node whose own API server is down.
+
+kube-vip now gets `KUBERNETES_SERVICE_HOST=127.0.0.1` and
+`KUBERNETES_SERVICE_PORT=6443`, so it checks only its own node's API server.
+This works because the pod runs with `hostNetwork: true` and the k3s serving
+certificate includes 127.0.0.1.
